@@ -1,0 +1,6 @@
+[submodule "Kexts/USBNet.kext"]
+	path = Kexts/USBNet.kext
+	url = https://github.com/macOS-on-Incus/USBNet.kext.git
+[submodule "OcBinaryData"]
+	path = OcBinaryData
+	url = https://github.com/acidanthera/OcBinaryData.git

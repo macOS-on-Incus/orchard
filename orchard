@@ -1,0 +1,271 @@
+#!/bin/bash
+
+set -euo pipefail
+
+ORCHARD="$0"
+USAGE="Usage: $ORCHARD <action>"
+if (($# == 0)); then
+    echo "$USAGE"
+    exit 2
+fi
+
+if ! [ -f /etc/os-release ]; then
+    echo "This script requires /etc/os-release to identify the current system"
+fi
+
+. /etc/os-release
+
+function builddir() {
+    echo "audk/Build/$1/RELEASE_GCC/X64"
+}
+
+function sign() {
+    sbsign --key sb.key --cert sb.crt "$1" --output "$1"
+}
+
+function copytostage2() {
+    cp -r "$1/$2" "$1/Stage-2/$2"
+}
+
+function updategit() {
+    git -C "$2" pull 2>/dev/null || git clone "$1" "$2"
+    git -C "$2" submodule update --init
+}
+
+function updatesource() {
+    echo source > .orchard
+    updategit https://github.com/acidanthera/audk.git audk
+    updategit https://github.com/macOS-on-Incus/PatchBootloaderPkg.git audk/PatchBootloaderPkg
+    git submodule update --init
+}
+
+function updatebinary() {
+    echo "Binary distribution not yet implemented"
+    # TODO: only fetch necessary OpenCore tools
+    exit 1
+}
+
+function distribution() {
+    if ! [ -f .orchard ]; then
+        echo "Orchard hasn’t been initialized; please run $ORCHARD init"
+        exit 1
+    fi
+
+    distribution=$(<.orchard)
+    if ! [ "$distribution" = binary ] && ! [ "$distribution" = source ]; then
+        echo "Unknown distribution $distribution; please rerun $ORCHARD init"
+        exit 1
+    fi
+
+    echo "$distribution"
+}
+
+OCUTIL=audk/OpenCorePkg/Utilities
+
+case "$1" in
+init|update)
+    USAGE="Usage: $ORCHARD $1 [--binary|--source]"
+
+    case "$ID" in
+    debian)
+        sudo apt install -y git
+        ;;
+    *)
+        echo "$ID is not currently a supported distribution; you are more than welcome to submit a PR at https://github.com/macOS-on-Incus/orchard"
+        ;;
+    esac
+
+    if [ "$1" = update ]; then
+        git pull
+    fi
+    shift
+
+    case "$#" in
+    0)
+        updatesource
+        ;;
+    1)
+        case "$1" in
+        --binary)
+            updatebinary
+            ;;
+        --source)
+            updatesource
+            ;;
+        *)
+            echo "Unknown option $1. $USAGE"
+            exit 2
+            ;;
+        esac
+        ;;
+    *)
+        echo "Can’t process that many parameters. $USAGE"
+        exit 2
+        ;;
+    esac
+
+    echo "=== Orchard initialization completed ==="
+    ;;
+
+build)
+    shift
+    if (($# != 0)); then
+        echo "Action build does not expect any argument"
+        exit 2
+    fi
+
+    case "$(distribution)" in
+    binary)
+        echo "Binary distribution not yet implemented"
+        exit 1
+        ;;
+    source)
+        case "$ID" in
+        debian)
+            sudo apt install -y acpica-tools build-essential libssl-dev nasm python-is-python3 uuid-dev
+            ;;
+        esac
+
+        echo "=== Building AUDK packages ==="
+        make -C audk/BaseTools
+        WORKSPACE="$(pwd)/audk"
+        export WORKSPACE
+        export EDK_TOOLS_PATH="$WORKSPACE/BaseTools"
+        export PYTHON_COMMAND=python3
+        export CONF_PATH="$WORKSPACE/Conf"
+        . audk/edksetup.sh
+        build -a X64 -b RELEASE -t GCC -p PatchBootloaderPkg/PatchBootloaderPkg.dsc
+        build -a X64 -b RELEASE -t GCC -p OpenCorePkg/OpenCorePkg.dsc
+
+        echo "=== Building vaulting tools ==="
+        make -C "$OCUTIL/RsaTool"
+        rm "$OCUTIL/CreateVault/RsaTool"
+        ln -s "../RsaTool/RsaTool" "$OCUTIL/CreateVault/RsaTool"
+        ;;
+    esac
+
+    echo "=== Build completed ==="
+    ;;
+
+genkeys)
+    shift
+    if (($# != 0)); then
+        echo "Action genkeys does not expect any argument"
+        exit 2
+    fi
+
+    case "$ID" in
+    debian)
+        sudo apt install -y efitools openssl
+        ;;
+    esac
+
+    openssl req -new -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 -subj "/CN=macOS on Incus/" -keyout sb.key -out sb.crt
+    openssl x509 -outform DER -in sb.crt -out sb.cer
+    ;;
+
+package)
+    shift
+
+    if (($# != 0)) && [ "$1" = --sign ]; then
+        shift
+        SIGN=1
+    else
+        SIGN=0
+    fi
+
+    case "$ID" in
+    debian)
+        sudo apt install -y bsdextrautils genisoimage jq uuid-runtime
+        if ((SIGN == 1)); then
+            sudo apt install -y efitools
+        fi
+        ;;
+    esac
+
+    case "$(distribution)" in
+    binary)
+        PBBUILD=bin
+        OCBUILD=bin
+        ;;
+    source)
+        PBBUILD="$(builddir PatchBootloaderPkg)"
+        OCBUILD="$(builddir OpenCorePkg)"
+        ;;
+    esac
+
+    case "$#" in
+    0)
+        BOARD="ANY"
+        ;;
+    1)
+        BOARD="$(jq -r --arg v "$1" '[to_entries[] | select(.value|startswith($v)) | .key][0]' "$OCUTIL/macrecovery/boards.json")"
+        ;;
+    *)
+        echo "Can’t process that many parameters. Usage: $ORCHARD package [--sign] [VERSION]"
+        exit 2
+        ;;
+    esac
+
+    TMP="$(mktemp -d)"
+
+    echo "=== Fetching macOS recovery disk ==="
+    if [ "$BOARD" = ANY ]; then
+        if [ -d com.apple.recovery.boot ]; then
+            cp -r com.apple.recovery.boot "$TMP/com.apple.recovery.boot"
+        else
+            "$OCUTIL/macrecovery/macrecovery.py" -o "$TMP/com.apple.recovery.boot" download
+        fi
+    else
+        "$OCUTIL/macrecovery/macrecovery.py" -b "$BOARD" -o "$TMP/com.apple.recovery.boot" download
+    fi
+
+    echo "=== Setting up ISO structure ==="
+    mkdir -p "$TMP"/{,Stage-2/}EFI/{BOOT,OC/Drivers}
+    cp Logo.bmp "$TMP/EFI/Logo.bmp"
+    copytostage2 "$TMP" EFI/Logo.bmp
+    cp "$PBBUILD/Stage1.efi" "$TMP/EFI/BOOT/BOOTX64.EFI"
+    cp "$PBBUILD/Stage2.efi" "$TMP/Stage-2/EFI/BOOT/BOOTX64.EFI"
+    if ((SIGN == 1)); then
+        sign "$TMP/EFI/BOOT/BOOTX64.EFI"
+        sign "$TMP/Stage-2/EFI/BOOT/BOOTX64.EFI"
+        cp sb.cer "$TMP/EFI/sb.cer"
+    fi
+
+    cp Stage-1.plist "$TMP/EFI/OC/config.plist"
+    cp Stage-2.plist "$TMP/Stage-2/EFI/OC/config.plist"
+    cp OcBinaryData/Drivers/HfsPlus.efi "$TMP/EFI/OC/Drivers/HfsPlus.efi"
+    if ((SIGN == 1)); then
+        sign "$TMP/EFI/OC/Drivers/HfsPlus.efi"
+    fi
+    copytostage2 "$TMP" EFI/OC/Drivers/HfsPlus.efi
+
+    cp "$OCBUILD/OpenRuntime.efi" "$TMP/EFI/OC/Drivers/OpenRuntime.efi"
+    if ((SIGN == 1)); then
+        sign "$TMP/EFI/OC/Drivers/OpenRuntime.efi"
+    fi
+    copytostage2 "$TMP" EFI/OC/Drivers/OpenRuntime.efi
+
+    cp -r Kexts "$TMP/EFI/OC/Kexts"
+    copytostage2 "$TMP" EFI/OC/Kexts
+    cp "$OCBUILD/OpenCore.efi" "$TMP/EFI/OC/OpenCore.efi"
+    copytostage2 "$TMP" EFI/OC/OpenCore.efi
+
+    echo "=== Vaulting OpenCore ==="
+    "$OCUTIL/CreateVault/sign.command" "$TMP/EFI/OC"
+    "$OCUTIL/CreateVault/sign.command" "$TMP/Stage-2/EFI/OC"
+    if ((SIGN == 1)); then
+        sign "$TMP/EFI/OC/OpenCore.efi"
+        sign "$TMP/Stage-2/EFI/OC/OpenCore.efi"
+    fi
+
+    genisoimage -iso-level 4 -udf -V "macOS Installation Disk" -o macOS.iso "$TMP"
+
+    rm -rf "$TMP"
+    ;;
+
+*)
+    echo "Unknown action $1. $USAGE"
+    exit 2
+    ;;
+esac

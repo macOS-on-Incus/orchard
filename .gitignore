@@ -1,0 +1,8 @@
+*.swp
+.orchard
+audk
+com.apple.recovery.boot
+macOS.iso
+sb.cer
+sb.crt
+sb.key
